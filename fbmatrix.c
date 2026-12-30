@@ -8,11 +8,15 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <dev/sun/fbio.h>
+#include <dev/wscons/wsconsio.h>
 
 static int fb = -1;
 static unsigned char *p = NULL;
 static size_t fb_bytes = 0;
+static int is_8bit = 1;
 static struct fbcmap orig;
+static uint32_t palette32[256];
+static int tty_fd = -1;
 
 static const unsigned char glyphs[32][8] = {
     {0x7E,0x02,0x04,0x18,0x10,0x10,0x10,0x00},
@@ -62,13 +66,19 @@ static void cleanup(int sig) {
     (void)sig;
     if (fb >= 0) {
         if (p && p != MAP_FAILED && fb_bytes > 0) memset(p, 0, fb_bytes);
-        ioctl(fb, FBIOPUTCMAP, &orig);
+        if (is_8bit) ioctl(fb, FBIOPUTCMAP, &orig);
+    }
+    if (tty_fd >= 0) {
+        unsigned int mode = WSDISPLAYIO_MODE_EMUL;
+        ioctl(tty_fd, WSDISPLAYIO_SMODE, &mode);
+        close(tty_fd);
     }
     _exit(0);
 }
 
-static inline void draw_glyph_fast(unsigned char *vram, int fb_w, int gx, int gy,
-                                   unsigned char g_idx, unsigned char color) {
+/* 8-bit indexed color renderer (SPARC cg3/cg6/tcx) */
+static inline void draw_glyph_8(unsigned char *vram, int fb_w, int gx, int gy,
+                                unsigned char g_idx, unsigned char color) {
     const unsigned char *bmp = glyphs[g_idx & 31];
     unsigned char *dst = vram + (gy * 16) * fb_w + (gx * 16);
     uint32_t c32 = (uint32_t)color * 0x01010101U;
@@ -90,6 +100,36 @@ static inline void draw_glyph_fast(unsigned char *vram, int fb_w, int gx, int gy
     }
 }
 
+/* 32-bit truecolor renderer (genfb / Bochs VGA / VirtIO-GPU) */
+static inline void draw_glyph_32(unsigned char *vram, int fb_w, int gx, int gy,
+                                 unsigned char g_idx, unsigned char color) {
+    const unsigned char *bmp = glyphs[g_idx & 31];
+    uint32_t *dst = (uint32_t *)vram + (gy * 16) * fb_w + (gx * 16);
+    uint32_t px = palette32[color];
+
+    for (int row = 0; row < 8; row++) {
+        unsigned char bits = bmp[row];
+        uint32_t *r0 = dst;
+        uint32_t *r1 = dst + fb_w;
+
+        for (int bit = 0; bit < 8; bit++) {
+            uint32_t val = (bits & (0x80 >> bit)) ? px : 0;
+            int x = bit * 2;
+            r0[x] = val; r0[x + 1] = val;
+            r1[x] = val; r1[x + 1] = val;
+        }
+        dst += fb_w * 2;
+    }
+}
+
+static inline void draw_glyph(unsigned char *vram, int fb_w, int gx, int gy,
+                              unsigned char g_idx, unsigned char color) {
+    if (is_8bit)
+        draw_glyph_8(vram, fb_w, gx, gy, g_idx, color);
+    else
+        draw_glyph_32(vram, fb_w, gx, gy, g_idx, color);
+}
+
 static void usage(const char *prog) {
     fprintf(stderr,
         "Usage: %s [-f fade] [-b max_green] [-d delay_ms] [-s streams]\n"
@@ -101,11 +141,18 @@ static void usage(const char *prog) {
 }
 
 int main(int argc, char **argv) {
-    int fade = 3;         /* Default: br - 3 (~8.5s trail duration at 100ms) */
-    int max_green = 138;  /* Default: rich dark emerald green */
-    int delay_ms = 100;   /* Default: 100ms (10 FPS) */
-    int streams = 2;      /* Default: 2 overlapping streams per column */
+    int fade = 3;
+    int max_green = 138;
+    int delay_ms = 100;
+    int streams = 2;
     int opt;
+
+    tty_fd = open("/dev/ttyE0", O_RDWR);
+    if (tty_fd >= 0) {
+        unsigned int mode = WSDISPLAYIO_MODE_DUMBFB;
+        ioctl(tty_fd, WSDISPLAYIO_SMODE, &mode);
+    }
+
 
     while ((opt = getopt(argc, argv, "f:b:d:s:h")) != -1) {
         switch (opt) {
@@ -140,9 +187,17 @@ int main(int argc, char **argv) {
 
     struct fbtype fbt;
     if (ioctl(fb, FBIOGTYPE, &fbt) < 0) { perror("FBIOGTYPE"); return 1; }
+
     int w = fbt.fb_width;
     int h = fbt.fb_height;
-    fb_bytes = (size_t)w * (size_t)h;
+    int bpp = (fbt.fb_depth > 0) ? (fbt.fb_depth / 8) : 1;
+    if (bpp != 1 && bpp != 4) {
+        fprintf(stderr, "Unsupported framebuffer depth: %d\n", fbt.fb_depth);
+        return 1;
+    }
+
+    is_8bit = (bpp == 1);
+    fb_bytes = (fbt.fb_size > 0) ? (size_t)fbt.fb_size : ((size_t)w * (size_t)h * (size_t)bpp);
 
     unsigned char r[256], g[256], b[256], or[256], og[256], ob[256];
     struct fbcmap cm = { 0, 256, r, g, b };
@@ -153,14 +208,23 @@ int main(int argc, char **argv) {
         g[i] = (i == 0) ? 0 : (unsigned char)(12 + (i * max_green) / 255);
         r[i] = (i > 235) ? (i - 235) * 6 : 0;
         b[i] = (i > 245) ? (i - 245) * 12 : 0;
+        /* Precompute XRGB8888 lookup table for 32-bit mode */
+        palette32[i] = ((uint32_t)r[i] << 16) | ((uint32_t)g[i] << 8) | (uint32_t)b[i];
     }
 
-    ioctl(fb, FBIOGETCMAP, &orig);
     signal(SIGINT, cleanup);
     signal(SIGTERM, cleanup);
-    ioctl(fb, FBIOPUTCMAP, &cm);
 
-    p = mmap(0, fb_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fb, 0x70016000);
+    if (is_8bit) {
+        ioctl(fb, FBIOGETCMAP, &orig);
+        ioctl(fb, FBIOPUTCMAP, &cm);
+    }
+
+    /* Try offset 0 first (genfb / modern fb / tcx), then Sun cg3/cg6 offset 0x70016000 */
+    p = mmap(0, fb_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fb, 0);
+    if (p == MAP_FAILED) {
+        p = mmap(0, fb_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fb, 0x70016000);
+    }
     if (p == MAP_FAILED) { perror("mmap"); cleanup(1); }
     memset(p, 0, fb_bytes);
 
@@ -200,8 +264,8 @@ int main(int argc, char **argv) {
                         cell_glyph[idx] = fast_rand() & 31;
                         mutated = 1;
                     }
-                    if (mutated || br == 0 || (old_br >> 3) != (br >> 3)) {
-                        draw_glyph_fast(p, w, gx, gy, cell_glyph[idx], br);
+                    if (mutated || (old_br >> 3) != (br >> 3)) {
+                        draw_glyph(p, w, gx, gy, cell_glyph[idx], br);
                     }
                 }
             }
@@ -220,7 +284,7 @@ int main(int argc, char **argv) {
                     int idx = drop_y[d] * cols + c;
                     cell_glyph[idx] = fast_rand() & 31;
                     cell_bright[idx] = 255;
-                    draw_glyph_fast(p, w, c, drop_y[d], cell_glyph[idx], 255);
+                    draw_glyph(p, w, c, drop_y[d], cell_glyph[idx], 255);
                 }
             }
         }
@@ -229,7 +293,6 @@ int main(int argc, char **argv) {
     }
 
     cleanup(0);
-    signal(SIGHUP, cleanup);
     return 0;
 }
 
